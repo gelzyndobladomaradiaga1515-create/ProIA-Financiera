@@ -1,0 +1,6 @@
+{
+  "name": "ProIA Financiera",
+  "description": "Gestión financiera sencilla en Lempiras para microempresas y pulperías, con registro diario en lenguaje natural e ideas claras.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
