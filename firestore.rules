@@ -57,11 +57,11 @@ service cloud.firestore {
         && data.date.size() == 10
         && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
         && data.description is string
-        && data.description.size() <= 200
+        && data.description.size() <= 500
         && data.type in ['Ingreso', 'Compra', 'Gasto Hormiga']
         && (data.amount is int || data.amount is float)
         && data.amount >= 0
-        && data.amount <= 100000000
+        && data.amount <= 10000000000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

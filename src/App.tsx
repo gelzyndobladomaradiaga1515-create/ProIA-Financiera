@@ -59,6 +59,11 @@ function ProIAWorkspace({ user }: { user: User }) {
       }
       setProfileReady(true);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('offline') || msg.includes('unavailable')) {
+        console.warn('Perfil se sincronizará al recuperar conexión.');
+        return;
+      }
       handleFirestoreError(err, OperationType.WRITE, userPath);
     }
   };
@@ -73,7 +78,7 @@ function ProIAWorkspace({ user }: { user: User }) {
     const q = query(
       collection(db, 'users', user.uid, 'movements'),
       where('ownerId', '==', user.uid),
-      limit(200),
+      limit(5000),
     );
 
     const unsubscribe = onSnapshot(
@@ -147,20 +152,24 @@ function ProIAWorkspace({ user }: { user: User }) {
     }
     const basePath = `users/${user.uid}/movements`;
     try {
-      const batch = writeBatch(db);
-      for (const item of items) {
-        const ref = doc(collection(db, 'users', user.uid, 'movements'));
-        batch.set(ref, {
-          ownerId: user.uid,
-          date: /^\d{4}-\d{2}-\d{2}$/.test(item.date) ? item.date : getTodayISO(),
-          description: item.description.slice(0, 200),
-          type: item.type,
-          amount: Math.max(0, Math.min(100000000, Number(item.amount) || 0)),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+        const slice = items.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const item of slice) {
+          const ref = doc(collection(db, 'users', user.uid, 'movements'));
+          batch.set(ref, {
+            ownerId: user.uid,
+            date: /^\d{4}-\d{2}-\d{2}$/.test(item.date) ? item.date : getTodayISO(),
+            description: item.description.slice(0, 500),
+            type: item.type,
+            amount: Math.max(0, Math.min(10000000000, Number(item.amount) || 0)),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
       }
-      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, basePath);
     }
@@ -178,13 +187,13 @@ function ProIAWorkspace({ user }: { user: User }) {
       payload.date = patch.date;
     }
     if (patch.description !== undefined) {
-      payload.description = patch.description.slice(0, 200);
+      payload.description = patch.description.slice(0, 500);
     }
     if (patch.type !== undefined) {
       payload.type = patch.type;
     }
     if (patch.amount !== undefined) {
-      payload.amount = Math.max(0, Math.min(100000000, Number(patch.amount) || 0));
+      payload.amount = Math.max(0, Math.min(10000000000, Number(patch.amount) || 0));
     }
 
     try {

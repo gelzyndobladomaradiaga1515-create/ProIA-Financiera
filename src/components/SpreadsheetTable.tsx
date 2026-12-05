@@ -222,7 +222,7 @@ export function SpreadsheetTable({
         if (amount > 0 || description.length > 0) {
           parsedEntries.push({
             date: normalizeImportedDate(dateVal),
-            description: description.slice(0, 200) || 'Movimiento importado',
+            description: description.slice(0, 500) || 'Movimiento importado',
             type: normalizeImportedType(typeVal),
             amount,
           });
@@ -524,7 +524,7 @@ export function SpreadsheetTable({
                     <td className="border-b border-r border-[#1E3A5F]/45 p-0 h-12">
                       <input
                         type="text"
-                        maxLength={200}
+                        maxLength={500}
                         value={descValue}
                         placeholder="Escribe el detalle..."
                         onChange={(e) =>
@@ -533,6 +533,18 @@ export function SpreadsheetTable({
                             [row.id]: e.target.value,
                           }))
                         }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
+                          } else if (e.key === 'Escape') {
+                            setDraftDescriptions((prev) => {
+                              const copy = { ...prev };
+                              delete copy[row.id];
+                              return copy;
+                            });
+                            e.currentTarget.blur();
+                          }
+                        }}
                         onBlur={() => {
                           if (row.id in draftDescriptions) {
                             const nextDesc = draftDescriptions[row.id].trim();
@@ -584,6 +596,14 @@ export function SpreadsheetTable({
                           value={draftAmount}
                           placeholder="0.00"
                           onChange={(e) => setDraftAmount(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              setDraftAmount(row.amount === 0 ? '' : String(row.amount));
+                              setEditingAmountId(null);
+                            }
+                          }}
                           onBlur={() => {
                             const val = parseFloat(draftAmount);
                             const cleanAmount =

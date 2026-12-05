@@ -1,11 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Loader2, Send, X } from 'lucide-react';
+import { Loader2, RotateCcw, Send, X } from 'lucide-react';
 import type { ChatMessage, FinancialSummary, Movement } from '../types';
 
 interface ChatbotWidgetProps {
   summary: FinancialSummary;
   movements: Movement[];
 }
+
+const WELCOME_MESSAGE: ChatMessage = {
+  id: 'welcome',
+  role: 'model',
+  text: '¡Hola! Soy tu ayudante de ProIA Financiera. Pregúntame sobre tus ventas, fugas o cómo usar la hoja.',
+};
 
 const QUICK_QUESTIONS = [
   '¿Cuánto llevo ganado hasta hoy?',
@@ -15,17 +21,13 @@ const QUICK_QUESTIONS = [
 
 export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
   const [isOpen, setIsOpen] = useState(false);
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'welcome',
-      role: 'model',
-      text: '¡Hola! Soy tu ayudante de ProIA Financiera. Pregúntame sobre tus ventas, fugas o cómo usar la hoja.',
-    },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_MESSAGE]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (isOpen && scrollRef.current) {
@@ -33,31 +35,64 @@ export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
     }
   }, [messages, isOpen]);
 
+  useEffect(() => {
+    if (isOpen) {
+      setTimeout(() => inputRef.current?.focus(), 50);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const handleResetChat = () => {
+    abortRef.current?.abort();
+    setLoading(false);
+    setError(null);
+    setMessages([WELCOME_MESSAGE]);
+    inputRef.current?.focus();
+  };
+
   const sendMessage = async (textToSend: string) => {
     const clean = textToSend.trim();
     if (!clean || loading) return;
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const now = Date.now();
     const userMsg: ChatMessage = {
-      id: `user-${Date.now()}`,
+      id: `user-${now}`,
       role: 'user',
       text: clean,
     };
+    const modelMsgId = `model-${now + 1}`;
+    const placeholderModelMsg: ChatMessage = {
+      id: modelMsgId,
+      role: 'model',
+      text: '',
+    };
 
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+    const historyToSend = messages
+      .filter((m) => m.id !== 'welcome' && m.text.trim().length > 0)
+      .map((m) => ({ role: m.role, text: m.text }));
+
+    setMessages((prev) => [...prev, userMsg, placeholderModelMsg]);
     setInput('');
     setLoading(true);
     setError(null);
 
     try {
-      const res = await fetch('/api/chat', {
+      const res = await fetch('/api/chat-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           message: clean,
-          history: messages
-            .filter((m) => m.id !== 'welcome')
-            .map((m) => ({ role: m.role, text: m.text })),
+          history: historyToSend,
           context: {
             summary: {
               ingresos: summary.ingresos,
@@ -65,7 +100,7 @@ export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
               gastosHormiga: summary.gastosHormiga,
               gananciaReal: summary.gananciaReal,
             },
-            recentEntries: movements.slice(0, 15).map((m) => ({
+            recentEntries: movements.slice(0, 60).map((m) => ({
               date: m.date,
               description: m.description,
               type: m.type,
@@ -75,24 +110,87 @@ export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
         }),
       });
 
-      const data = (await res.json()) as { reply?: string; error?: string };
       if (!res.ok) {
-        setError(data.error ?? 'No se pudo responder en este momento.');
+        let errText = 'No se pudo responder en este momento.';
+        try {
+          const errJson = (await res.json()) as { error?: string };
+          if (errJson.error) errText = errJson.error;
+        } catch {
+          // Non-JSON error response
+        }
+        setMessages((prev) => prev.filter((m) => m.id !== modelMsgId));
+        setError(errText);
         return;
       }
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `model-${Date.now()}`,
-          role: 'model',
-          text: data.reply ?? 'No entendí bien, ¿me repites la pregunta?',
-        },
-      ]);
-    } catch {
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error('No se pudo leer la respuesta en vivo.');
+      }
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let accumulated = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() ?? '';
+
+        for (const event of events) {
+          const line = event
+            .split('\n')
+            .find((l) => l.startsWith('data: '));
+          if (!line) continue;
+
+          try {
+            const payload = JSON.parse(line.slice(6)) as {
+              chunk?: string;
+              error?: string;
+              done?: boolean;
+            };
+
+            if (payload.error) {
+              setMessages((prev) => prev.filter((m) => m.id !== modelMsgId));
+              setError(payload.error);
+              return;
+            }
+
+            if (payload.chunk) {
+              accumulated += payload.chunk;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === modelMsgId ? { ...m, text: accumulated } : m,
+                ),
+              );
+            }
+          } catch {
+            // Ignore malformed SSE chunk
+          }
+        }
+      }
+
+      if (!accumulated.trim()) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === modelMsgId
+              ? { ...m, text: 'No pude generar una respuesta. Intenta preguntar de otra forma.' }
+              : m,
+          ),
+        );
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setMessages((prev) => prev.filter((m) => m.id !== modelMsgId));
       setError('No hay conexión con el ayudante. Intenta de nuevo.');
     } finally {
       setLoading(false);
+      setTimeout(() => inputRef.current?.focus(), 30);
     }
   };
 
@@ -107,23 +205,36 @@ export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
         <div
           role="dialog"
           aria-label="Ventana de ayuda Chatbot"
-          className="w-[330px] sm:w-[370px] h-[440px] bg-white border-[1.5px] border-[#1E3A5F] rounded-xl shadow-xl flex flex-col overflow-hidden"
+          className="w-[calc(100vw-2.5rem)] max-w-[380px] h-[440px] max-h-[75vh] bg-white border-[1.5px] border-[#1E3A5F] rounded-xl shadow-xl flex flex-col overflow-hidden"
         >
           <div className="bg-[#0B2D59] px-4 py-3 flex items-center justify-between text-white shrink-0">
             <div>
               <h3 className="text-sm font-bold leading-tight">Ayuda ProIA</h3>
               <p className="text-[11px] text-[#86EFAC]">
-                Respuestas simples sobre tu caja
+                Respuestas rápidas sobre tu caja
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setIsOpen(false)}
-              aria-label="Cerrar ayuda"
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-[#9AE6B4] hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-[#86EFAC]"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1">
+              {messages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleResetChat}
+                  aria-label="Nueva conversación"
+                  title="Nueva conversación"
+                  className="w-8 h-8 rounded-lg flex items-center justify-center text-[#9AE6B4] hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-[#86EFAC]"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsOpen(false)}
+                aria-label="Cerrar ayuda"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-[#9AE6B4] hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-[#86EFAC]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           <div
@@ -144,7 +255,14 @@ export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
                       : 'bg-white border border-slate-200 text-slate-800'
                   }`}
                 >
-                  {msg.text}
+                  {msg.text ? (
+                    msg.text
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      <span>Escribiendo...</span>
+                    </span>
+                  )}
                 </div>
               </div>
             ))}
@@ -159,20 +277,11 @@ export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
                     key={q}
                     type="button"
                     onClick={() => void sendMessage(q)}
-                    className="text-left text-xs text-[#0B2D59] bg-white hover:bg-blue-50 border border-slate-200 rounded-lg px-3 py-2 transition-colors"
+                    className="text-left text-xs text-[#0B2D59] bg-white hover:bg-blue-50 border border-slate-200 rounded-lg px-3 py-2 transition-colors cursor-pointer"
                   >
                     {q}
                   </button>
                 ))}
-              </div>
-            )}
-
-            {loading && (
-              <div className="flex justify-start">
-                <div className="bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-500 inline-flex items-center gap-2">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  <span>Pensando...</span>
-                </div>
               </div>
             )}
 
@@ -188,6 +297,7 @@ export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
             className="p-2.5 bg-white border-t border-slate-200 flex items-center gap-2 shrink-0"
           >
             <input
+              ref={inputRef}
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -200,7 +310,7 @@ export function ChatbotWidget({ summary, movements }: ChatbotWidgetProps) {
               type="submit"
               disabled={loading || input.trim().length === 0}
               aria-label="Enviar pregunta"
-              className="w-10 h-10 rounded-lg bg-[#0B2D59] hover:bg-[#123F7A] text-white inline-flex items-center justify-center shrink-0 disabled:opacity-40"
+              className="w-10 h-10 rounded-lg bg-[#0B2D59] hover:bg-[#123F7A] text-white inline-flex items-center justify-center shrink-0 disabled:opacity-40 cursor-pointer"
             >
               <Send className="w-4 h-4" aria-hidden="true" />
             </button>

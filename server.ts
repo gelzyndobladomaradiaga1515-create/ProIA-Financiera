@@ -10,19 +10,37 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
+let cachedAiClient: GoogleGenAI | null = null;
+
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('Falta configurar GEMINI_API_KEY en el servidor.');
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedAiClient) {
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+  return cachedAiClient;
+}
+
+function safeParseJson<T>(raw: string | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  const trimmed = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '');
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 function formatGeminiError(err: unknown): { status: number; message: string } {
@@ -52,7 +70,7 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
 }
 
 const app = express();
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 interface EntryContext {
   date: string;
@@ -68,15 +86,15 @@ interface SummaryContext {
   gananciaReal: number;
 }
 
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({ ok: true });
+});
+
 app.post('/api/parse-entries', async (req: Request, res: Response) => {
   try {
     const { text, today } = req.body as { text?: string; today?: string };
     if (!text || typeof text !== 'string' || text.trim().length === 0) {
       res.status(400).json({ error: 'Escribe lo que vendiste o gastaste para registrarlo.' });
-      return;
-    }
-    if (text.length > 600) {
-      res.status(400).json({ error: 'El texto es muy largo. Intenta con una frase más corta.' });
       return;
     }
 
@@ -93,7 +111,7 @@ app.post('/api/parse-entries', async (req: Request, res: Response) => {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         systemInstruction: [
           'Eres un ayudante práctico de caja diaria para pulperías y microempresas en Honduras (moneda: Lempiras, L).',
-          'Tu trabajo es leer una oración cotidiana y convertirla en uno o varios movimientos ordenados para la hoja de cálculo.',
+          'Tu trabajo es leer una oración o lista cotidiana y convertirla en uno o varios movimientos ordenados para la hoja de cálculo.',
           'Clasifica cada movimiento exactamente en uno de estos tres tipos:',
           '- "Ingreso": dinero que entra por ventas del día, cobro de fiados, venta de recargas, servicios o cualquier entrada de dinero.',
           '- "Compra": compra de mercadería o insumos para el negocio/pulpería (refrescos, pan, granos, huevos, lácteos, inventario, pago a proveedor, bolsas de empaque).',
@@ -129,9 +147,7 @@ app.post('/api/parse-entries', async (req: Request, res: Response) => {
       },
     });
 
-    const parsed = JSON.parse((response.text ?? '{"entries":[]}').trim()) as {
-      entries?: EntryContext[];
-    };
+    const parsed = safeParseJson<{ entries?: EntryContext[] }>(response.text, { entries: [] });
     const validEntries = (parsed.entries ?? [])
       .filter(
         (item) =>
@@ -145,7 +161,7 @@ app.post('/api/parse-entries', async (req: Request, res: Response) => {
       )
       .map((item) => ({
         date: /^\d{4}-\d{2}-\d{2}$/.test(item.date) ? item.date : referenceDate,
-        description: item.description.trim(),
+        description: item.description.trim().slice(0, 500),
         type: item.type,
         amount: Math.round(item.amount * 100) / 100,
       }));
@@ -238,10 +254,7 @@ app.post('/api/parse-receipt', async (req: Request, res: Response) => {
       },
     });
 
-    const parsed = JSON.parse((response.text ?? '{"entries":[]}').trim()) as {
-      entries?: EntryContext[];
-    };
-
+    const parsed = safeParseJson<{ entries?: EntryContext[] }>(response.text, { entries: [] });
     const validEntries = (parsed.entries ?? [])
       .filter(
         (item) =>
@@ -255,7 +268,7 @@ app.post('/api/parse-receipt', async (req: Request, res: Response) => {
       )
       .map((item) => ({
         date: /^\d{4}-\d{2}-\d{2}$/.test(item.date) ? item.date : referenceDate,
-        description: item.description.trim(),
+        description: item.description.trim().slice(0, 500),
         type: item.type,
         amount: Math.round(item.amount * 100) / 100,
       }));
@@ -287,11 +300,21 @@ app.post('/api/insights', async (req: Request, res: Response) => {
       return;
     }
 
-    const sampleEntries = entries.slice(0, 40);
+    const compactEntries = entries.slice(0, 150).map((e) => ({
+      d: e.date,
+      desc: e.description,
+      t: e.type,
+      m: e.amount,
+    }));
+
     const ai = getAiClient();
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
-      contents: JSON.stringify({ summary, movements: sampleEntries }),
+      contents: JSON.stringify({
+        summary,
+        totalMovementsCount: entries.length,
+        movements: compactEntries,
+      }),
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         systemInstruction: [
@@ -328,12 +351,124 @@ app.post('/api/insights', async (req: Request, res: Response) => {
       },
     });
 
-    const data = JSON.parse((response.text ?? '{}').trim());
+    const data = safeParseJson(response.text, {
+      headline: 'Resumen de tu negocio',
+      summaryText: 'Revisa tus movimientos recientes para seguir mejorando tu ganancia.',
+      ideas: [],
+    });
     res.json(data);
   } catch (err) {
     console.error('Error in /api/insights:', err);
     const formatted = formatGeminiError(err);
     res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+function buildCompactChatContext(
+  summary: SummaryContext,
+  entries: EntryContext[],
+): string {
+  const recentLines = entries
+    .slice(0, 60)
+    .map((m) => `${m.date}|${m.description}|${m.type}|L${m.amount.toFixed(2)}`)
+    .join('\n');
+
+  return [
+    `Caja actual (${entries.length} movimientos en total):`,
+    `- Ingresos: L ${summary.ingresos.toFixed(2)}`,
+    `- Compras de mercadería: L ${summary.compras.toFixed(2)}`,
+    `- Gastos Hormiga / Fugas: L ${summary.gastosHormiga.toFixed(2)}`,
+    `- Ganancia Real: L ${summary.gananciaReal.toFixed(2)}`,
+    recentLines ? `Movimientos recientes (fecha|detalle|tipo|monto):\n${recentLines}` : 'Sin movimientos aún.',
+  ].join('\n');
+}
+
+app.post('/api/chat-stream', async (req: Request, res: Response) => {
+  const { message, history, context } = req.body as {
+    message?: string;
+    history?: Array<{ role: 'user' | 'model'; text: string }>;
+    context?: {
+      summary?: SummaryContext;
+      recentEntries?: EntryContext[];
+    };
+  };
+
+  if (!message || typeof message !== 'string' || !message.trim()) {
+    res.status(400).json({ error: 'Escribe una pregunta para ayudarte.' });
+    return;
+  }
+
+  const safeHistory = Array.isArray(history)
+    ? history
+        .slice(-12)
+        .filter(
+          (m) =>
+            m &&
+            (m.role === 'user' || m.role === 'model') &&
+            typeof m.text === 'string' &&
+            m.text.trim().length > 0,
+        )
+        .map((m) => ({
+          role: m.role,
+          parts: [{ text: m.text }],
+        }))
+    : [];
+
+  const summary = context?.summary ?? {
+    ingresos: 0,
+    compras: 0,
+    gastosHormiga: 0,
+    gananciaReal: 0,
+  };
+  const recent = Array.isArray(context?.recentEntries) ? context.recentEntries : [];
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  try {
+    const ai = getAiClient();
+    const stream = await ai.models.generateContentStream({
+      model: 'gemini-4-hydrogen',
+      contents: [
+        ...safeHistory,
+        {
+          role: 'user',
+          parts: [{ text: message.trim() }],
+        },
+      ],
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction: [
+          'Eres el asistente rápido de ProIA Financiera para dueños de pulperías y microempresas.',
+          'Responde SIEMPRE en español sencillo, amable y directo (2 a 4 líneas claras o lista corta), sin términos contables complicados.',
+          'La moneda es el Lempira (L).',
+          buildCompactChatContext(summary, recent),
+          'Si preguntan cómo registrar movimientos, recuérdales que pueden escribirlo en lenguaje natural arriba (ej. "Vendí L1,200 y gasté L80 en café"), subir un CSV/Excel o tomar foto a una factura.',
+        ].join('\n'),
+      },
+    });
+
+    for await (const chunk of stream) {
+      if (res.writableEnded) break;
+      const text = chunk.text;
+      if (text) {
+        res.write(`data: ${JSON.stringify({ chunk: text })}\n\n`);
+      }
+    }
+
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.end();
+    }
+  } catch (err) {
+    console.error('Error in /api/chat-stream:', err);
+    const formatted = formatGeminiError(err);
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+      res.end();
+    }
   }
 });
 
@@ -355,7 +490,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
 
     const safeHistory = Array.isArray(history)
       ? history
-          .slice(-8)
+          .slice(-12)
           .filter(
             (m) =>
               m &&
@@ -375,7 +510,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       gastosHormiga: 0,
       gananciaReal: 0,
     };
-    const recent = (context?.recentEntries ?? []).slice(0, 20);
+    const recent = Array.isArray(context?.recentEntries) ? context.recentEntries : [];
 
     const ai = getAiClient();
     const response = await ai.models.generateContent({
@@ -390,12 +525,10 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         systemInstruction: [
-          'Eres el asistente de ayuda rápida de ProIA Financiera para dueños de pulperías y microempresas.',
-          'Responde SIEMPRE en español sencillo, amable y muy breve (máximo 3 a 4 líneas o lista corta), sin términos contables complicados.',
+          'Eres el asistente rápido de ProIA Financiera para dueños de pulperías y microempresas.',
+          'Responde SIEMPRE en español sencillo, amable y directo (2 a 4 líneas claras o lista corta), sin términos contables complicados.',
           'La moneda es el Lempira (L).',
-          `Datos actuales de la caja del usuario: Ingresos totales: L ${summary.ingresos.toFixed(2)}, Compras de mercadería: L ${summary.compras.toFixed(2)}, Gastos Hormiga / Fugas: L ${summary.gastosHormiga.toFixed(2)}, Ganancia Real: L ${summary.gananciaReal.toFixed(2)}.`,
-          `Últimos movimientos registrados: ${JSON.stringify(recent)}`,
-          'Si el usuario pregunta cómo registrar algo, recuérdale que puede escribirlo arriba en lenguaje natural como "Vendí 1,200 y gasté 80 en café".',
+          buildCompactChatContext(summary, recent),
         ].join('\n'),
       },
     });
